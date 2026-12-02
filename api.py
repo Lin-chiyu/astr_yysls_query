@@ -31,7 +31,10 @@ BASE_URL = "https://datamsapi.ds.163.com"
 EP_PROXY_ROLE = "/v1/h72roletool/proxyGameRole"  # 角色全量档案(推荐,数据最全)
 EP_ROLE_INFO = "/v1/h72roletool/roleInfo"        # 家园/突破/功法日常等
 EP_QUERY_PVP = "/v1/h72roletool/queryPvp"        # PVP 数据
-GET_BIND_LIST_URL = "https://inf.ds.163.com/v1/web/role-list-query/getBindList"  # 账号下绑定的角色列表
+GET_BIND_LIST_URL = "https://inf.ds.163.com/v1/web/role-list-query/getBindList"
+# 侠境周报:先用登录 cookie 换一个当周的 report token,再查战斗列表
+WEEKLY_TOKEN_URL = "https://inf.ds.163.com/v1/web/game/report/getReportToken"
+PVE_BATTLE_LIST_URL = "https://datamsapi.ds.163.com/v1/h72roletool/queryPveBattleList"  # 账号下绑定的角色列表
 
 BIZ_OK = 0  # 响应里 code==0 为成功
 
@@ -58,6 +61,7 @@ class Credential:
     dts: str = "2026"
     uid: str = ""
     nick: str = ""
+    server: str = ""
     cookies: list[dict] = field(default_factory=list)
     enabled: bool = True
     _cooldown_until: float = field(default=0.0, repr=False)
@@ -96,6 +100,7 @@ class CredentialPool:
                     dts=str(acc.get("dts") or "2026").strip(),
                     uid=uid,
                     nick=str(acc.get("nick") or "").strip(),
+                    server=str(acc.get("server") or "").strip(),
                     cookies=uid_cookies.get(uid, []),
                     enabled=bool(acc.get("enabled", True)),
                 )
@@ -282,6 +287,80 @@ class DashenClient:
         return data
 
     # -- 业务方法 ------------------------------------------------------------
+
+    async def post_json(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
+        """无 token 的普通 POST(周报 token 类接口用)。"""
+        session = self._session
+        if session is None or session.closed:
+            session = self._session = aiohttp.ClientSession(timeout=self._timeout)
+        body_str = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+        xsrf = str(uuid.uuid4())
+        headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Content-Type": "application/json;charset=UTF-8",
+            "GL-ClientType": "60",
+            "GL-Uid": str(uuid.uuid4()),
+            "GL-DeviceId": str(uuid.uuid4()).split("-")[0],
+            "GL-X-XSRF-TOKEN": xsrf,
+            "GL-CheckSum": self._checksum(body_str, xsrf),
+            "Origin": "https://act.ds.163.com",
+            "Referer": "https://act.ds.163.com/",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+            ),
+        }
+        try:
+            async with session.post(url, data=body_str.encode("utf-8"), headers=headers) as resp:
+                if resp.status != 200:
+                    raise DashenAPIError(f"接口返回 HTTP {resp.status}({url.split('?')[0]})")
+                return await resp.json(content_type=None)
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            raise DashenAPIError(f"网络请求失败:{type(e).__name__}") from e
+        except DashenAPIError:
+            raise
+        except Exception as e:
+            raise DashenAPIError(f"响应解析失败:{type(e).__name__}") from e
+
+    async def _pve_server(self, cred: Credential) -> str:
+        """侠境接口必须带角色所在服务器;配置里没有就用登录 cookie 查一次。"""
+        if cred.server:
+            return cred.server
+        roles = await self.query_bind_list(cred.cookies)
+        for r in roles:
+            if r.get("role_id") == cred.role_id and r.get("server"):
+                cred.server = str(r["server"])
+                return cred.server
+        raise DashenAPIError("查不到这个角色在哪个服,重新扫码登录一次再试。")
+
+    async def query_pve_battle_list(self, cred: Credential) -> dict[str, Any]:
+        """本周侠境战绩:通关次数、首领奖励领取情况、通关记录列表。
+
+        需要登录 cookie —— 周报 token 只能靠登录态换。
+        """
+        if not cred.cookies:
+            raise DashenAPIError("查侠境得先登录一次:私聊发「燕云登录」,扫个码就好。")
+        server = await self._pve_server(cred)
+        res = await self.post_with_cookies(
+            WEEKLY_TOKEN_URL,
+            {"appKey": "h72", "roleId": cred.role_id, "server": server,
+             "source": 1, "type": "weekly"},
+            cred,
+        )
+        result = res.get("result") or {}
+        token = str(result.get("token") or "")
+        day = str(result.get("day") or "")
+        if not token:
+            raise DashenAPIError("拿不到本周的侠境数据,登录可能过期了,重新扫码登录一次试试。")
+        data = await self.post_json(
+            PVE_BATTLE_LIST_URL,
+            {"token": token, "server": server, "roleId": cred.role_id,
+             "uid": "", "dts": day},
+        )
+        if data.get("code") not in (0, "0"):
+            msg = data.get("errorMsg") or data.get("errMsg") or data.get("code")
+            raise DashenAPIError(f"侠境记录查询失败:{msg}")
+        return data.get("data") or {}
 
     async def query_bind_list(self, cookies: list[dict]) -> list[dict[str, Any]]:
         """用扫码得到的登录 cookie 查该账号绑定的燕云角色。

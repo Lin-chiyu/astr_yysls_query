@@ -47,6 +47,7 @@ HELP_TEXT = """【燕云十六声查询】指令列表
 - 燕云面板 <角色名>:调号助手数据(属性面板/流派/全服基准对比)
 - 燕云分析 <角色名>:流派养成对标报告(词条/战力对标 + 带部位的洗练方向,图片卡)
 - 燕云战绩 <角色名>:PVP 数据
+- 燕云侠境 <角色名>:本周侠境(副本)战绩(通关次数/首领奖励/记录列表),也可直接发「副本」
 - 燕云状态:登录状态自检(仅管理员)
 - 燕云帮助:本说明
 
@@ -511,6 +512,24 @@ class YanyunQueryPlugin(Star):
         blocks = await self._fetch_blocks(role_id, "pvp", f"燕云PVP · {role_id}")
         await self._deliver_to_user(event, blocks)
         # PVP 图卡已直接送达用户,不再回灌数据给 LLM,避免追加总结
+        return self._stop_after_delivery(event)
+
+    @filter.llm_tool(name="yanyun_xiajing")
+    async def yanyun_xiajing(self, event: AstrMessageEvent, role_id: str = "") -> str:
+        """查询燕云十六声角色本周的侠境(副本)战绩:本周侠境/百业侠境通关次数、每周首领奖励领取情况、每场通关记录(副本名、玩法、是否AI队、通关耗时)。当用户问「本周侠境打了几次」「侠境/副本通关记录」「本周首领奖励领了没」「这周打了哪些副本」时调用。
+
+        Args:
+            role_id(string): 要查询的燕云角色名。用户没有明确指定角色,请传空字符串,将自动查询该用户绑定的角色
+        """
+        role_id, err = await self._resolve_role_for_llm(event, role_id)
+        if err:
+            return err
+        try:
+            cred = self.client._pool.by_role(role_id)
+            data = await self.client.query_pve_battle_list(cred)
+        except DashenAPIError as e:
+            return str(e)
+        await event.send(event.plain_result(self._xiajing_text(data)))
         return self._stop_after_delivery(event)
 
     @filter.llm_tool(name="yanyun_analyze_build")
@@ -1054,6 +1073,20 @@ class YanyunQueryPlugin(Star):
         async for r in self._send_blocks(event, await self._fetch_blocks(identity, "pvp", f"燕云PVP · {identity}")):
             yield r
 
+    @filter.command("燕云侠境", alias={"yy侠境", "副本", "燕云副本", "yy副本"})
+    async def yy_xiajing(self, event: AstrMessageEvent, identity: str = ""):
+        identity, err = await self._ensure_queryable(event, identity)
+        if err:
+            yield event.plain_result(err)
+            return
+        try:
+            cred = self.client._pool.by_role(identity)
+            data = await self.client.query_pve_battle_list(cred)
+        except DashenAPIError as e:
+            yield event.plain_result(f"[燕云侠境] {e}")
+            return
+        yield event.plain_result(self._xiajing_text(data))
+
     # ------------------------------------------------------------------ 管理
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -1205,6 +1238,35 @@ class YanyunQueryPlugin(Star):
         except (TypeError, ValueError):
             return None
         return i - 1 if 1 <= i <= n else None
+
+    @staticmethod
+    def _xiajing_text(data: dict) -> str:
+        """侠境周报 -> 人看的文本。"""
+        recs = data.get("records") or []
+        xj = int(data.get("xiajingPassCount") or 0)
+        club = int(data.get("clubXiajingPassCount") or 0)
+        rw = data.get("weekReward") or {}
+        lines = [
+            f"【本周侠境】通关 {xj} 次 · 百业侠境 {club} 次",
+            "首领奖励 侠境 {}/2 · 试剑 {}/2 · 百业 {}/1".format(
+                int(rw.get("普通侠境") or 0),
+                int(rw.get("试剑") or 0),
+                int(rw.get("百业侠境") or 0),
+            ),
+        ]
+        if not recs:
+            lines.append("这周还没有通关记录。")
+            return "\n".join(lines)
+        lines.append("")
+        for i, r in enumerate(recs, 1):
+            cost = int(round(float(r.get("costTime") or 0)))
+            m, s = divmod(cost, 60)
+            ai = "AI 队" if int(r.get("hasAi") or 0) else "真人队"
+            lines.append(
+                f"{i}. {r.get('fbName') or '未知副本'} · {r.get('wanfa') or '侠境'} · {ai} · "
+                f"{r.get('logtime') or ''} · {m} 分 {s} 秒"
+            )
+        return "\n".join(lines)
 
     @staticmethod
     def _login_done_text(st: dict) -> str:
